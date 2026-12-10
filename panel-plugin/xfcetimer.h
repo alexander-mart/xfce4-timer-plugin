@@ -33,6 +33,7 @@ typedef struct alarm
   gpointer pd;
   gint timeout_period_in_sec,    /* Active countdown period */
           rem_repetitions;      /* Remaining repeats */
+  gint last_remaining;          /* Previous seconds-to-alarm, -1 if unset */
   guint timeout,repeat_timeout;	/* The timeout IDs */
   GTimer *timer; /* Keeps track of the time elapsed */
 } alarm_t;
@@ -40,8 +41,14 @@ typedef struct alarm
 typedef struct
 {
   GtkWidget *settings_dialog;
-  GtkWidget *box; /* v/hbox that holds pbar */
+  GtkWidget *eventbox; /* Click target around icon and progress bar */
+  GtkWidget *box; /* v/hbox that holds the panel widgets */
+  GtkWidget *icon; /* Symbolic icon shown on the panel */
   GtkWidget *pbar; /* Progress bar */
+  gboolean show_icon; /* Show the panel icon */
+  gboolean show_progress; /* Show the progress bar */
+  guint update_timeout; /* Single timeout that drives every alarm */
+  gboolean in_update; /* update_function is on the stack */
   GtkWidget *tree; /* Treeview */
   GtkWidget *buttonadd, *buttonedit, *buttonremove; /* options window buttons */
   GtkWidget *buttonup, *buttondown;
