@@ -141,147 +141,255 @@ fill_liststore (plugin_data *pd, GList *selected)
 
 
 
+/* Seconds until the alarm's HH:MM. 0 means that minute is now. */
+static gint
+alarm_seconds_remaining (const alarm_t *alrm)
+{
+  GDateTime *now;
+  gint now_sec, target, diff;
+
+  if (alrm->is_utc)
+    now = g_date_time_new_now_utc ();
+  else
+    now = g_date_time_new_now_local ();
+
+  now_sec = g_date_time_get_hour (now) * 3600
+            + g_date_time_get_minute (now) * 60
+            + g_date_time_get_second (now);
+  g_date_time_unref (now);
+
+  target = alrm->time * 60;
+  diff = target - now_sec;
+  if (diff < 0)
+    diff += 24 * 60 * 60;
+
+  return diff;
+}
+
+
+
+static gboolean
+any_timer_running (plugin_data *pd)
+{
+  GList *list;
+
+  for (list = pd->alarm_list; list != NULL; list = list->next)
+    {
+      if (((alarm_t *) list->data)->timer_on)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+
+
+/* Drop the shared timeout once nothing is counting. Not for use from
+ * update_function(): that callback is removed by returning FALSE. */
+static void
+stop_update_if_idle (plugin_data *pd)
+{
+  if (any_timer_running (pd))
+    return;
+
+  if (pd->update_timeout != 0)
+    {
+      g_source_remove (pd->update_timeout);
+      pd->update_timeout = 0;
+    }
+}
+
+
+
 /**
  * This is the update function that updates the
- * tooltip, pbar and keeps track of elapsed time
+ * tooltip, pbar and keeps track of elapsed time.
+ * One source serves every alarm; a source per alarm ran this
+ * function once per active timer and showed the dialog that many times.
  **/
 static gboolean
 update_function (gpointer data)
 {
   plugin_data *pd = (plugin_data *) data;
   gint elapsed_sec, remaining;
-  //for showing the progress of the first to finish
   gint min_remaining_time = G_MAXINT;
-  gchar *tiptext = NULL, *temp, *dialog_title, *dialog_message;
-  gchar *finalTipText = g_strdup("");
+  gchar *tiptext, *temp, *dialog_title, *dialog_message;
+  gchar *finalTipText = g_strdup ("");
   GtkWidget *dialog;
-  GList *list = NULL;
+  GList *list;
   alarm_t *alrm;
   gboolean callAgain = FALSE;
   gboolean firstActiveTimer = TRUE;
+  gboolean due;
+
+  /* Showing the alarm dialog can re-enter the main loop. A nested
+   * call would expire the same alarm again and drop this source. */
+  if (pd->in_update)
+    return TRUE;
+  pd->in_update = TRUE;
 
   list = pd->alarm_list;
 
-  while (list){
+  while (list)
+    {
       alrm = (alarm_t *) list->data;
-      if(alrm->timer_on){
+      tiptext = NULL;
 
-      elapsed_sec = (gint) g_timer_elapsed(alrm->timer, NULL);
-  /* If countdown is not over, update tooltip */
-      if (elapsed_sec < alrm->timeout_period_in_sec) {
-          remaining = alrm->timeout_period_in_sec - elapsed_sec;
+      if (alrm->timer_on && alrm->timer)
+        {
+          due = FALSE;
 
-          if (remaining >= 3600)
-            tiptext = g_strdup_printf (_("%dh %dm %ds left"), remaining / 3600,
-                                       (remaining % 3600) / 60, remaining % 60);
-          else if (remaining >= 60)
-            tiptext = g_strdup_printf (_("%dm %ds left"), remaining / 60,
-                                       remaining % 60);
-          else
-            tiptext = g_strdup_printf (_("%ds left"), remaining);
-
-          if (alrm->is_paused)
+          if (alrm->is_countdown)
             {
-              temp = g_strconcat (tiptext, _(" (Paused)"), NULL);
+              elapsed_sec = (gint) g_timer_elapsed (alrm->timer, NULL);
+              remaining = alrm->timeout_period_in_sec - elapsed_sec;
+              if (remaining <= 0)
+                due = TRUE;
+            }
+          else
+            {
+              /* Clock alarms follow wall time. The old elapsed-time
+               * check expired them while they were still pending. */
+              remaining = alarm_seconds_remaining (alrm);
+              if (remaining == 0
+                  || (alrm->last_remaining >= 0
+                      && alrm->last_remaining <= (UPDATE_INTERVAL / 1000) + 2
+                      && remaining > 12 * 60 * 60))
+                due = TRUE;
+              alrm->last_remaining = remaining;
+            }
+
+          /* If countdown is not over, update tooltip */
+          if (!due)
+            {
+              if (remaining >= 3600)
+                tiptext = g_strdup_printf (_("%dh %dm %ds left"), remaining / 3600,
+                                           (remaining % 3600) / 60, remaining % 60);
+              else if (remaining >= 60)
+                tiptext = g_strdup_printf (_("%dm %ds left"), remaining / 60,
+                                           remaining % 60);
+              else
+                tiptext = g_strdup_printf (_("%ds left"), remaining);
+
+              if (alrm->is_paused)
+                {
+                  temp = g_strconcat (tiptext, _(" (Paused)"), NULL);
+                  g_free (tiptext);
+                  tiptext = temp;
+                }
+
+              if (remaining < min_remaining_time
+                  && alrm->timeout_period_in_sec > 0)
+                {
+                  gdouble fraction = (gdouble) remaining
+                                     / alrm->timeout_period_in_sec;
+
+                  min_remaining_time = remaining;
+                  if (fraction < 0.0)
+                    fraction = 0.0;
+                  if (fraction > 1.0)
+                    fraction = 1.0;
+                  gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar),
+                                                 fraction);
+                }
+
+              temp = g_strconcat (alrm->name, "\t", tiptext, NULL);
               g_free (tiptext);
               tiptext = temp;
+
+              if (!firstActiveTimer)
+                {
+                  temp = g_strconcat ("\n", tiptext, NULL);
+                  g_free (tiptext);
+                  tiptext = temp;
+                }
+              firstActiveTimer = FALSE;
+
+              temp = g_strconcat (finalTipText, tiptext, NULL);
+              g_free (finalTipText);
+              g_free (tiptext);
+              finalTipText = temp;
             }
-          if(alrm->timeout_period_in_sec < min_remaining_time){
-              min_remaining_time = alrm->timeout_period_in_sec;
-              gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(pd->pbar),
-                      1.0 - ((gdouble) elapsed_sec) / alrm->timeout_period_in_sec);
-          }
-      callAgain =  TRUE;
-      }else{
+          else
+            {
               gchar *command;
 
               /* Countdown is over, stop timer and free resources */
-              if (alrm->timer)
-                  g_timer_destroy(alrm->timer);
+              g_timer_destroy (alrm->timer);
               alrm->timer = NULL;
-              /* Disable tooltips, reset pbar */
-              gtk_widget_set_tooltip_text (GTK_WIDGET (pd->base), "");
-              gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
-
               alrm->timeout = 0;
               alrm->timer_on = FALSE;
+              alrm->is_paused = FALSE;
 
               /* If an alarm command is set, it overrides the default (if any) */
-              if (strlen(alrm->command)>0)
-                command = g_strdup(alrm->command);
+              if (strlen (alrm->command) > 0)
+                command = g_strdup (alrm->command);
               else if (pd->use_global_command)
                 command = g_strdup (pd->global_command);
               else
-                command = g_strdup("");
+                command = g_strdup ("");
 
-              if ((strlen(command) == 0) || !pd->nowin_if_alarm) {
-                gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
+              if ((strlen (command) == 0) || !pd->nowin_if_alarm)
+                {
+                  /* Display the name of the alarm when the countdown ends */
+                  dialog_message = g_strdup_printf (_("Beeep! :) \nTime is up for the alarm %s."), alrm->name);
+                  dialog_title = g_strdup_printf (_("Timer %s"), alrm->name);
 
-                /* Display the name of the alarm when the countdown ends */
-                dialog_message = g_strdup_printf(_("Beeep! :) \nTime is up for the alarm %s."), alrm->name);
-                dialog_title = g_strdup_printf(_("Timer %s"), alrm->name);
+                  dialog = gtk_message_dialog_new (NULL, GTK_DIALOG_MODAL,
+                                                   GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+                                                   "%s", dialog_message);
 
-                dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL,
-                        GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "%s", dialog_message);
+                  gtk_window_set_keep_above ((GtkWindow *) dialog, TRUE);
+                  gtk_window_set_title ((GtkWindow *) dialog, dialog_title);
+                  gtk_dialog_add_button ((GtkDialog *) dialog, _("Close"), 0);
+                  gtk_dialog_add_button ((GtkDialog *) dialog, _("Rerun the timer"), 1);
+                  g_signal_connect (dialog, "response",
+                                    G_CALLBACK (dialog_response),
+                                    alrm);
 
-                gtk_window_set_keep_above((GtkWindow *) dialog, TRUE);
-
-                gtk_window_set_title((GtkWindow *) dialog, dialog_title);
-
-                gtk_dialog_add_button((GtkDialog *) dialog, _("Close"), 0);
-                gtk_dialog_add_button((GtkDialog *) dialog, _("Rerun the timer"), 1);
-
-                g_signal_connect(dialog, "response",
-                        G_CALLBACK(dialog_response),
-                        alrm);
-
-                g_free(dialog_title);
-                g_free(dialog_message);
-
-                gtk_widget_show(dialog);
-            }
-
-            if (strlen(command) > 0) {
-
-                g_spawn_command_line_async(command, NULL);
-
-                if (pd->repeat_alarm_command) {
-                    alrm->is_repeating = TRUE;
-                    alrm->rem_repetitions = pd->repetitions;
-                    if (alrm->repeat_timeout != 0)
-                        g_source_remove(alrm->repeat_timeout);
-                    alrm->repeat_timeout = g_timeout_add(pd->repeat_interval * 1000, repeat_alarm, alrm);
-                } else {
-                    g_clear_pointer (&command, g_free);
+                  g_free (dialog_title);
+                  g_free (dialog_message);
+                  gtk_widget_show (dialog);
                 }
+
+              if (strlen (command) > 0)
+                {
+                  g_spawn_command_line_async (command, NULL);
+
+                  if (pd->repeat_alarm_command)
+                    {
+                      alrm->is_repeating = TRUE;
+                      alrm->rem_repetitions = pd->repetitions;
+                      if (alrm->repeat_timeout != 0)
+                        g_source_remove (alrm->repeat_timeout);
+                      alrm->repeat_timeout = g_timeout_add (pd->repeat_interval * 1000,
+                                                            repeat_alarm, alrm);
+                    }
+                }
+
+              g_free (command);
+
+              /* Start next alarm if configured */
+              if (alrm->next_alarm)
+                start_timer (pd, alrm->next_alarm);
             }
-
-          // Start next alarm if configured
-          if (alrm->next_alarm)
-            start_timer(pd, alrm->next_alarm);
-
-          }
-          //tiptext = g_strconcat("\t", tiptext, NULL);
-          temp = g_strconcat(alrm->name ,"\t", tiptext, NULL);
-          g_free(tiptext);
-          tiptext = temp;
-          //if not first
-          if(firstActiveTimer){
-            firstActiveTimer = FALSE;
-          }else{
-            temp = g_strconcat("\n", tiptext, NULL);
-            g_free(tiptext);
-            tiptext = temp;
-          }
-          temp = g_strconcat(finalTipText, tiptext, NULL);
-          g_free(finalTipText);
-          finalTipText = temp;
         }
-        list = g_list_next (list);
-      }
-  gtk_widget_set_tooltip_text (GTK_WIDGET(pd->base), finalTipText);
-  g_free(tiptext);
-  g_free(finalTipText);
+
+      list = g_list_next (list);
+    }
+
+  callAgain = any_timer_running (pd);
+
+  if (!callAgain)
+    gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
+
+  gtk_widget_set_tooltip_text (GTK_WIDGET (pd->base), finalTipText);
+  g_free (finalTipText);
+
+  if (!callAgain)
+    pd->update_timeout = 0;
+
+  pd->in_update = FALSE;
 
   return callAgain;
 }
@@ -325,6 +433,10 @@ start_timer (plugin_data *pd, alarm_t* alrm)
   if (alrm == NULL)
     return;
 
+  if (alrm->timer)
+    g_timer_destroy (alrm->timer);
+  alrm->timer = NULL;
+
   gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 1);
 
   /**
@@ -346,7 +458,9 @@ start_timer (plugin_data *pd, alarm_t* alrm)
 
       timeout_period = (alrm->time) * 60 - ((60 * cur_h + cur_m) * 60 + cur_s);
 
-      if (timeout_period < 0)
+      /* Already at this minute: the next occurrence is tomorrow.
+       * Leaving 0 here made the following poll look like a fresh expiry. */
+      if (timeout_period <= 0)
         timeout_period += 24 * 60 * 60;
 
       alrm->is_countdown = FALSE;
@@ -359,6 +473,7 @@ start_timer (plugin_data *pd, alarm_t* alrm)
     }
 
   alrm->timeout_period_in_sec = timeout_period;
+  alrm->last_remaining = -1;
 
   /* start the timer */
   alrm->timer = g_timer_new ();
@@ -367,7 +482,9 @@ start_timer (plugin_data *pd, alarm_t* alrm)
   gtk_widget_set_tooltip_text (GTK_WIDGET (pd->base), alrm->info);
 
   g_timer_start (alrm->timer);
-  alrm->timeout = g_timeout_add (UPDATE_INTERVAL, update_function, pd);
+
+  if (pd->update_timeout == 0)
+    pd->update_timeout = g_timeout_add (UPDATE_INTERVAL, update_function, pd);
 }
 
 
@@ -403,6 +520,8 @@ start_stop_callback (GtkWidget* menuitem, gpointer list)
       /* Disable tooltips, reset pbar */
       gtk_widget_set_tooltip_text (GTK_WIDGET (pd->base), "");
       gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
+
+      stop_update_if_idle (pd);
 
       return;
 
@@ -450,23 +569,29 @@ pause_resume_selected (GtkWidget* menuitem, gpointer data)
 
 
 
-/* Callback when clicking on pbar. Pops the menu up/down */
-static void
-pbar_clicked (GtkWidget *pbar, GdkEventButton *event, gpointer data)
+/* Callback when clicking the panel widget. Pops the menu up/down */
+static gboolean
+pbar_clicked (GtkWidget *widget, GdkEventButton *event, gpointer data)
 {
   plugin_data *pd = (plugin_data *) data;
 
   make_menu (pd);
 
   if (!pd->menu)
-    return;
+    return FALSE;
 
   if (event->button == 1)
-    gtk_menu_popup_at_widget (GTK_MENU (pd->menu), pd->pbar,
-                              GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST,
-                              NULL);
-  else
+    {
+      gtk_menu_popup_at_widget (GTK_MENU (pd->menu), widget,
+                                GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST,
+                                NULL);
+      return TRUE;
+    }
+
+  if (event->button != 3)
     gtk_menu_popdown (GTK_MENU (pd->menu));
+
+  return FALSE;
 }
 
 /* This function help to remove left padding from menu */
@@ -1167,9 +1292,32 @@ down_clicked (GtkButton *button, gpointer data)
 
 
 static void
+update_icon_size (XfcePanelPlugin *plugin, plugin_data *pd)
+{
+  gint size;
+
+  if (!pd->icon)
+    return;
+
+  size = xfce_panel_plugin_get_size (plugin);
+  if (size > BORDER)
+    size -= BORDER;
+
+  gtk_image_set_pixel_size (GTK_IMAGE (pd->icon), size);
+}
+
+
+
+static void
 update_pbar_orientation (XfcePanelPlugin *plugin, plugin_data *pd)
 {
-  if (xfce_panel_plugin_get_orientation (plugin) == GTK_ORIENTATION_HORIZONTAL)
+  gint panel_size = xfce_panel_plugin_get_size (plugin);
+  gboolean horizontal;
+
+  horizontal = xfce_panel_plugin_get_orientation (plugin) == GTK_ORIENTATION_HORIZONTAL;
+  update_icon_size (plugin, pd);
+
+  if (horizontal)
     {
       /* vertical bar */
       gtk_orientable_set_orientation (GTK_ORIENTABLE (pd->box),
@@ -1180,9 +1328,9 @@ update_pbar_orientation (XfcePanelPlugin *plugin, plugin_data *pd)
       gtk_progress_bar_set_inverted (GTK_PROGRESS_BAR (pd->pbar), TRUE);
       gtk_widget_set_halign (GTK_WIDGET (pd->pbar), GTK_ALIGN_CENTER);
       gtk_widget_set_hexpand (GTK_WIDGET (pd->pbar), TRUE);
+      gtk_widget_set_size_request (GTK_WIDGET (pd->pbar), PBAR_THICKNESS, -1);
 
-      gtk_widget_set_size_request (GTK_WIDGET (plugin), -1,
-                                   xfce_panel_plugin_get_size (plugin));
+      gtk_widget_set_size_request (GTK_WIDGET (plugin), -1, panel_size);
     }
   else
     {
@@ -1195,9 +1343,16 @@ update_pbar_orientation (XfcePanelPlugin *plugin, plugin_data *pd)
       gtk_progress_bar_set_inverted (GTK_PROGRESS_BAR (pd->pbar), FALSE);
       gtk_widget_set_valign (GTK_WIDGET (pd->pbar), GTK_ALIGN_CENTER);
       gtk_widget_set_hexpand (GTK_WIDGET (pd->pbar), FALSE);
+      gtk_widget_set_size_request (GTK_WIDGET (pd->pbar), -1, PBAR_THICKNESS);
 
-      gtk_widget_set_size_request (GTK_WIDGET (plugin),
-                                   xfce_panel_plugin_get_size (plugin), -1);
+      gtk_widget_set_size_request (GTK_WIDGET (plugin), panel_size, -1);
+    }
+
+  if (pd->eventbox)
+    {
+      gtk_widget_set_size_request (pd->eventbox,
+                                   horizontal ? PBAR_THICKNESS : -1,
+                                   horizontal ? -1 : PBAR_THICKNESS);
     }
 }
 
@@ -1220,6 +1375,8 @@ size_changed (XfcePanelPlugin *plugin, gint size, plugin_data *pd)
     gtk_widget_set_size_request (GTK_WIDGET (plugin), -1, size);
   else
     gtk_widget_set_size_request (GTK_WIDGET (plugin), size, -1);
+
+  update_icon_size (plugin, pd);
 
   return TRUE;
 }
@@ -1328,6 +1485,9 @@ load_settings (plugin_data *pd)
               pd->repeat_interval = xfce_rc_read_int_entry (rc,
                                                             "repeat_interval",
                                                             10);
+              pd->show_icon = xfce_rc_read_bool_entry (rc, "show_icon", TRUE);
+              pd->show_progress = xfce_rc_read_bool_entry (rc, "show_progress",
+                                                           TRUE);
             }
 
           update_pbar_orientation (pd->base, pd);
@@ -1420,6 +1580,8 @@ save_settings (XfcePanelPlugin *plugin, plugin_data *pd)
   xfce_rc_write_bool_entry (rc, "repeat_alarm", pd->repeat_alarm_command);
   xfce_rc_write_int_entry (rc, "repetitions", pd->repetitions);
   xfce_rc_write_int_entry (rc, "repeat_interval", pd->repeat_interval);
+  xfce_rc_write_bool_entry (rc, "show_icon", pd->show_icon);
+  xfce_rc_write_bool_entry (rc, "show_progress", pd->show_progress);
   xfce_rc_close (rc);
 
   g_free (file);
@@ -1447,6 +1609,10 @@ plugin_free (XfcePanelPlugin *plugin, plugin_data *pd)
   GList *list = NULL;
   alarm_t *alrm;
   list = pd->alarm_list;
+
+  if (pd->update_timeout != 0)
+    g_source_remove (pd->update_timeout);
+  pd->update_timeout = 0;
 
   while (list){
     alrm = (alarm_t *) list->data;
@@ -1507,6 +1673,30 @@ dialog_response (GtkWidget *dlg, int response, alarm_t* alrm)
 
   start_timer (pd, alrm);
   gtk_widget_destroy (dlg);
+}
+
+
+
+static void
+toggle_show_icon (GtkToggleButton *button, gpointer data)
+{
+  plugin_data *pd = (plugin_data *) data;
+
+  pd->show_icon = gtk_toggle_button_get_active (button);
+  if (pd->icon)
+    gtk_widget_set_visible (pd->icon, pd->show_icon);
+}
+
+
+
+static void
+toggle_show_progress (GtkToggleButton *button, gpointer data)
+{
+  plugin_data *pd = (plugin_data *) data;
+
+  pd->show_progress = gtk_toggle_button_get_active (button);
+  if (pd->pbar)
+    gtk_widget_set_visible (pd->pbar, pd->show_progress);
 }
 
 
@@ -1721,6 +1911,18 @@ plugin_create_options (XfcePanelPlugin *plugin, plugin_data *pd)
                       FALSE,
                       BORDER);
 
+  button = gtk_check_button_new_with_label (_("Show icon on panel"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), pd->show_icon);
+  g_signal_connect (G_OBJECT (button), "toggled",
+                    G_CALLBACK (toggle_show_icon), pd);
+  gtk_box_pack_start (GTK_BOX (vbox), button, FALSE, FALSE, WIDGET_SPACING);
+
+  button = gtk_check_button_new_with_label (_("Show progress bar"));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), pd->show_progress);
+  g_signal_connect (G_OBJECT (button), "toggled",
+                    G_CALLBACK (toggle_show_progress), pd);
+  gtk_box_pack_start (GTK_BOX (vbox), button, FALSE, FALSE, WIDGET_SPACING);
+
   button = gtk_check_button_new_with_label (
       _("Don't display a warning if an alarm command is set"));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), pd->nowin_if_alarm);
@@ -1856,6 +2058,23 @@ Cheng-Chia Tseng <pswo10680@gmail.com>\n";
 
 
 
+static GtkWidget *
+timer_icon_new (void)
+{
+  GtkIconTheme *theme;
+  const gchar *name = "appointment-soon-symbolic";
+
+  theme = gtk_icon_theme_get_default ();
+  if (gtk_icon_theme_has_icon (theme, "alarm-symbolic"))
+    name = "alarm-symbolic";
+  else if (gtk_icon_theme_has_icon (theme, "xfce4-timer-plugin"))
+    name = "xfce4-timer-plugin";
+
+  return gtk_image_new_from_icon_name (name, GTK_ICON_SIZE_BUTTON);
+}
+
+
+
 /**
  * create_sample_control
  * Create a new instance of the plugin.
@@ -1874,10 +2093,16 @@ create_plugin_control (XfcePanelPlugin *plugin)
   pd->base = plugin;
   pd->count = 0;
   pd->pbar = gtk_progress_bar_new ();
+  pd->icon = timer_icon_new ();
+  pd->show_icon = TRUE;
+  pd->show_progress = TRUE;
   pd->liststore = gtk_list_store_new (4, G_TYPE_POINTER, /* Column 0: GList alarm list node */
                                       G_TYPE_STRING, /* Column 1: Name */
                                       G_TYPE_STRING, /* Column 2: Timer period/alarm time - info string */
                                       G_TYPE_STRING); /* Command to run */
+  pd->eventbox = gtk_event_box_new ();
+  gtk_event_box_set_visible_window (GTK_EVENT_BOX (pd->eventbox), FALSE);
+  gtk_widget_add_events (pd->eventbox, GDK_BUTTON_PRESS_MASK);
   pd->box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   pd->buttonadd = NULL;
   pd->buttonedit = NULL;
@@ -1913,17 +2138,25 @@ create_plugin_control (XfcePanelPlugin *plugin)
   }
 
   gtk_container_set_border_width (GTK_CONTAINER (pd->box), BORDER / 2);
-  gtk_container_add (GTK_CONTAINER (plugin), pd->box);
+  gtk_container_add (GTK_CONTAINER (plugin), pd->eventbox);
+  gtk_container_add (GTK_CONTAINER (pd->eventbox), pd->box);
 
-  gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
-  gtk_box_pack_start (GTK_BOX (pd->box), pd->pbar, FALSE, FALSE, 0);
+  if (!any_timer_running (pd))
+    gtk_progress_bar_set_fraction (GTK_PROGRESS_BAR (pd->pbar), 0);
+  gtk_box_pack_start (GTK_BOX (pd->box), pd->icon, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (pd->box), pd->pbar, TRUE, TRUE, 0);
 
   update_pbar_orientation (pd->base, pd);
 
-  g_signal_connect (G_OBJECT (plugin), "button-press-event",
+  g_signal_connect (G_OBJECT (pd->eventbox), "button-press-event",
                     G_CALLBACK (pbar_clicked), pd);
 
   gtk_widget_show_all (GTK_WIDGET (plugin));
+
+  if (!pd->show_icon)
+    gtk_widget_hide (pd->icon);
+  if (!pd->show_progress)
+    gtk_widget_hide (pd->pbar);
 
   g_signal_connect (plugin, "free-data", G_CALLBACK (plugin_free), pd);
 
