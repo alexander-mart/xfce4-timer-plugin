@@ -7,7 +7,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    # Ubuntu 22.04 has Xfce 4.16; meson.build requires libxfce4panel >= 4.18.
+    container: debian:12
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - name: Install git
         run: |
